@@ -1,5 +1,98 @@
+import { detectSheet, readDetectedRegions, learnDocumentLayout, hasIncompleteId, ID_FIELDS } from './omr.mjs';
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { Upload, FileSpreadsheet, Plus, Trash2, CheckCircle2, ScanSearch, Settings, ChevronRight, ChevronDown, ChevronUp, Download, ZoomIn, ZoomOut, LayoutTemplate, ChevronLeft, Layers, ScanLine, GraduationCap, Hash, UserSquare2, X, Loader2, RotateCw, Menu, GitBranch, Camera, FileText, Signature, Save, BookmarkPlus } from 'lucide-react';
+import { Upload, FileSpreadsheet, Plus, Trash2, CheckCircle2, ScanSearch, Settings, ChevronRight, ChevronDown, ChevronUp, Download, ZoomIn, ZoomOut, LayoutTemplate, ChevronLeft, Layers, ScanLine, GraduationCap, Hash, UserSquare2, X, Loader2, RotateCw, Menu, GitBranch, Camera, FileText, Signature, Save, BookmarkPlus, Pencil, Check } from 'lucide-react';
+
+const BLACK_PIXEL_THRESHOLD = 200;
+const LINE_DARK_THRESHOLD = BLACK_PIXEL_THRESHOLD;
+const ANSWER_DARK_THRESHOLD = BLACK_PIXEL_THRESHOLD;
+// Scanned marks can be light after PDF/image rendering. Use these only to
+// reject background noise; the answer decision is driven by relative contrast.
+const ANSWER_MIN_FILL = 0.05;
+const ANSWER_OBVIOUS_GAP = 0.05;
+
+const getLongestDarkRun = (data, rowOffset, rowWidth, threshold = LINE_DARK_THRESHOLD) => {
+    let longestRun = 0;
+    let currentRun = 0;
+    for (let x = 0; x < rowWidth; x++) {
+        const idx = (rowOffset + x) * 4;
+        const value = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
+        if (value < threshold) {
+            currentRun += 1;
+            longestRun = Math.max(longestRun, currentRun);
+        } else {
+            currentRun = 0;
+        }
+    }
+    return longestRun;
+};
+
+const getBestHorizontalLine = (ctx, width, height) => {
+    const searchStartY = Math.floor(height * 0.3);
+    const searchEndY = Math.floor(height * 0.5);
+    const searchStartX = Math.floor(width * 0.2);
+    const searchWidth = Math.floor(width * 0.8);
+    try {
+        const pixels = ctx.getImageData(searchStartX, searchStartY, searchWidth, searchEndY - searchStartY);
+        const minLineLength = Math.floor(searchWidth * 0.35);
+        let best = { y: -1, length: 0 };
+        for (let y = 0; y < searchEndY - searchStartY; y++) {
+            const length = getLongestDarkRun(pixels.data, y * searchWidth, searchWidth);
+            if (length >= minLineLength && length > best.length) {
+                best = { y: searchStartY + y, length };
+            }
+        }
+        return best;
+    } catch (e) {
+        console.warn('Line Y detection failed', e);
+        return { y: -1, length: 0 };
+    }
+};
+
+const classifyAnswerScores = (scores, labels) => {
+    if (!scores.length || scores.every(score => score < ANSWER_MIN_FILL)) {
+        return { label: 'BLANK', selectedIndex: -1, confidence: Math.max(...scores, 0), averages: [] };
+    }
+
+    const averages = scores.map((score, index) => {
+        const others = scores.filter((_, otherIndex) => otherIndex !== index);
+        const average = others.reduce((sum, value) => sum + value, 0) / others.length;
+        return { index, score, average, gap: score - average };
+    });
+    // A filled option has a high own fill ratio while the mean of the other
+    // options stays low. This is the inverse of the old highest-score logic.
+    const candidates = averages.filter(item => item.score >= ANSWER_MIN_FILL && item.gap >= ANSWER_OBVIOUS_GAP);
+
+    if (candidates.length === 1) {
+        const candidate = candidates[0];
+        return {
+            label: labels[candidate.index] || 'BLANK',
+            selectedIndex: candidate.index,
+            confidence: candidate.gap,
+            averages,
+        };
+    }
+
+    return {
+        label: candidates.length > 1 ? 'MULT' : 'BLANK',
+        selectedIndex: -1,
+        confidence: candidates.length > 1 ? Math.max(...candidates.map(candidate => candidate.gap)) : Math.max(...scores, 0),
+        averages,
+    };
+};
+
+const validateTemplate = (template) => {
+    if (!template || typeof template !== 'object') return 'Template must be an object.';
+    if (template.schemaVersion !== 1) return 'Unsupported template version.';
+    if (!Array.isArray(template.idRegions) || !Array.isArray(template.answerRegions)) return 'Template regions are invalid.';
+    const regions = [...template.idRegions, ...template.answerRegions];
+    for (const region of regions) {
+        for (const key of ['xRatio', 'yRatio', 'wRatio', 'hRatio']) {
+            if (!Number.isFinite(region[key]) || region[key] < 0 || region[key] > 1) return `Invalid region ${key}.`;
+        }
+        if (!Number.isInteger(region.rows) || region.rows < 1 || !Number.isInteger(region.cols) || region.cols < 1 || !Array.isArray(region.labels) || region.labels.length < 1) return 'Invalid region rows, columns, or labels.';
+    }
+    return null;
+};
 
 const App = () => {
     // State for multiple pages
@@ -18,6 +111,7 @@ const App = () => {
     const [toast, setToast] = useState(null); // Toast notification state
     const [showIdModal, setShowIdModal] = useState(false);
     const [idModalIdx, setIdModalIdx] = useState(0);
+    const [isEditingIds, setIsEditingIds] = useState(false); // toggle: when true, all ID fields in bottom results panel become dropdowns
 
     // Grading State
     const [answerKeyInput, setAnswerKeyInput] = useState("");
@@ -92,6 +186,7 @@ const App = () => {
     const [editingTemplateId, setEditingTemplateId] = useState(null);
     const [drawLineY, setDrawLineY] = useState(null); // adjustable detected horizontal line Y (image coords)
     const [drawLineX, setDrawLineX] = useState(null); // adjustable detected vertical line X (image coords)
+    const importTemplateInputRef = useRef(null);
     const [isDraggingLineY, setIsDraggingLineY] = useState(false);
     const [isDraggingLineX, setIsDraggingLineX] = useState(false);
     const [useLineY, setUseLineY] = useState(true); // toggle: use horizontal alignment
@@ -217,7 +312,7 @@ const App = () => {
         let xOffset = 0;
         let yOffset = 0;
         if (currentPage) {
-            const auto = await detectOffsetsFromImage(currentPage.imageUrl, currentPage.width, currentPage.height);
+            const auto = await detectOffsetsFromImage(currentPage.imageUrl, currentPage.width, currentPage.height, currentPage.documentLayout);
             // Y axis: use adjusted line if toggle is on
             if (useLineY && drawLineY != null) {
                 yOffset = drawLineY - (currentPage.height * 0.227);
@@ -246,6 +341,7 @@ const App = () => {
             const newTpl = {
                 id: Date.now().toString(),
                 name: savedName,
+                schemaVersion: 1,
                 createdAt: new Date().toISOString(),
                 idRegions, answerRegions,
                 sourceXOffset: xOffset,
@@ -307,7 +403,9 @@ const App = () => {
         const idRegions = (page.regions || []).filter(r => r.type === 'id');
         if (idRegions.length === 0) return `Page ${index + 1}`;
 
-        const values = idRegions.map(r => getVal(r.id));
+        const values = idRegions.some(r=>ID_FIELDS.some(f=>r.id.endsWith(`_id_${f.suffix}`)))
+            ? ID_FIELDS.map(f=>getVal(idRegions.find(r=>r.id.endsWith(`_id_${f.suffix}`))?.id))
+            : idRegions.map(r => getVal(r.id));
         if (values.every(v => v === '?')) return `Page ${index + 1}`;
 
         return values.join('');
@@ -449,33 +547,8 @@ const App = () => {
     // --- Helper: Line Detection ---
     const detectVerticalOffset = (ctx, width, height) => {
         const EXPECTED_Y_RATIO = 0.227;
-        const searchStartY = Math.floor(height * 0.3);
-        const searchEndY = Math.floor(height * 0.5);
-        const searchStartX = Math.floor(width * 0.2);
-        const searchWidth = Math.floor(width * 0.8);
-        try {
-            const pixels = ctx.getImageData(searchStartX, searchStartY, searchWidth, searchEndY - searchStartY);
-            const data = pixels.data;
-            const searchH = searchEndY - searchStartY;
-            let maxDarkness = 0;
-            let bestY = -1;
-            for (let y = 0; y < searchH; y++) {
-                let darkPixels = 0;
-                for (let x = 0; x < searchWidth; x++) {
-                    const idx = (y * searchWidth + x) * 4;
-                    const val = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
-                    if (val < 200) darkPixels++;
-                }
-                if (darkPixels > searchWidth * 0.4) {
-                    if (darkPixels > maxDarkness) { maxDarkness = darkPixels; bestY = y; }
-                }
-            }
-            if (bestY !== -1) {
-                const detectedAbsoluteY = searchStartY + bestY;
-                return detectedAbsoluteY - (height * EXPECTED_Y_RATIO);
-            }
-        } catch (e) { console.warn("Y-alignment failed", e); }
-        return 0;
+        const detectedLine = getBestHorizontalLine(ctx, width, height);
+        return detectedLine.y >= 0 ? detectedLine.y - (height * EXPECTED_Y_RATIO) : 0;
     };
 
     // --- Helper: Get absolute X position of detected vertical line ---
@@ -496,7 +569,7 @@ const App = () => {
                 for (let y = 0; y < searchHeight; y++) {
                     const idx = (y * searchW + x) * 4;
                     const val = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
-                    if (val < 200) darkPixels++;
+                    if (val < BLACK_PIXEL_THRESHOLD) darkPixels++;
                 }
                 if (darkPixels > searchHeight * 0.5) {
                     if (darkPixels > maxDarkness) { maxDarkness = darkPixels; bestX = x; }
@@ -511,32 +584,7 @@ const App = () => {
 
     // --- Helper: Get absolute Y position of detected horizontal line ---
     const getDetectedLineY = (ctx, width, height) => {
-        const searchStartY = Math.floor(height * 0.3);
-        const searchEndY = Math.floor(height * 0.5);
-        const searchStartX = Math.floor(width * 0.2);
-        const searchWidth = Math.floor(width * 0.8);
-        try {
-            const pixels = ctx.getImageData(searchStartX, searchStartY, searchWidth, searchEndY - searchStartY);
-            const data = pixels.data;
-            const searchH = searchEndY - searchStartY;
-            let maxDarkness = 0;
-            let bestY = -1;
-            for (let y = 0; y < searchH; y++) {
-                let darkPixels = 0;
-                for (let x = 0; x < searchWidth; x++) {
-                    const idx = (y * searchWidth + x) * 4;
-                    const val = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
-                    if (val < 200) darkPixels++;
-                }
-                if (darkPixels > searchWidth * 0.4) {
-                    if (darkPixels > maxDarkness) { maxDarkness = darkPixels; bestY = y; }
-                }
-            }
-            if (bestY !== -1) {
-                return searchStartY + bestY;
-            }
-        } catch (e) { console.warn("Line Y detection failed", e); }
-        return -1;
+        return getBestHorizontalLine(ctx, width, height).y;
     };
 
     const detectHorizontalOffset = (ctx, width, height) => {
@@ -556,7 +604,7 @@ const App = () => {
                 for (let y = 0; y < searchHeight; y++) {
                     const idx = (y * searchW + x) * 4;
                     const val = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
-                    if (val < 200) darkPixels++;
+                    if (val < BLACK_PIXEL_THRESHOLD) darkPixels++;
                 }
                 if (darkPixels > searchHeight * 0.5) {
                     if (darkPixels > maxDarkness) { maxDarkness = darkPixels; bestX = x; }
@@ -598,7 +646,7 @@ const App = () => {
     };
 
     // --- Offset Detection from Image URL (async helper) ---
-    const detectOffsetsFromImage = (imageUrl) => {
+    const detectOffsetsFromImage = (imageUrl, _width, _height, documentLayout = null) => {
         return new Promise((resolve) => {
             const img = new Image();
             img.onload = () => {
@@ -609,7 +657,7 @@ const App = () => {
                 ctx.drawImage(img, 0, 0);
                 const yOffset = detectVerticalOffset(ctx, img.width, img.height);
                 const xOffset = detectHorizontalOffset(ctx, img.width, img.height);
-                resolve({ xOffset, yOffset });
+                resolve({ xOffset, yOffset, lineY: getDetectedLineY(ctx, img.width, img.height), sheet: detectSheet(ctx.getImageData(0, 0, img.width, img.height).data, img.width, img.height, 'p0', documentLayout) });
             };
             img.onerror = () => resolve({ xOffset: 0, yOffset: 0 });
             img.src = imageUrl;
@@ -719,7 +767,7 @@ const App = () => {
                     detectedLineY: detectedLineY > 0 ? detectedLineY : null,
                     detectedLineX: detectedLineX > 0 ? detectedLineX : null,
                     results: {},
-                    regions: getStandardRegions(img.width, img.height, 'p0', xOffset, yOffset)
+                    regions: detectSheet(ctx.getImageData(0, 0, img.width, img.height).data, img.width, img.height, 'p0')?.regions || getStandardRegions(img.width, img.height, 'p0', xOffset, yOffset)
                 }]);
                 if (containerRef.current) {
                     const initialScale = Math.min(1, containerRef.current.clientWidth / img.width);
@@ -771,8 +819,19 @@ const App = () => {
                     detectedLineY: detectedLineY > 0 ? detectedLineY : null,
                     detectedLineX: detectedLineX > 0 ? detectedLineX : null,
                     results: {},
-                    regions: getStandardRegions(canvas.width, canvas.height, `p${i - 1}`, xOffset, yOffset)
+                    regions: detectSheet(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, `p${i - 1}`)?.regions || getStandardRegions(canvas.width, canvas.height, `p${i - 1}`, xOffset, yOffset)
                 });
+            }
+            // Learn the common printed layout across this PDF, then re-register
+            // each page independently before reading that pupil's marks.
+            const documentLayout = learnDocumentLayout(loadedPages);
+            if (documentLayout) {
+                for (let i = 0; i < loadedPages.length; i++) {
+                    setProgress({current:i + 1,total:loadedPages.length});
+                    const page = loadedPages[i];
+                    const {sheet} = await detectOffsetsFromImage(page.imageUrl,page.width,page.height,documentLayout);
+                    if (sheet) loadedPages[i] = {...page,documentLayout,regions:sheet.regions.map(r=>({...r,id:r.id.replace('p0_',`p${page.id}_`)}))};
+                }
             }
             setPages(loadedPages);
             if (loadedPages.length > 0) {
@@ -796,10 +855,11 @@ const App = () => {
             currentPage.regions, currentPage.width, currentPage.height
         );
         // Capture source page offsets so we can re-align when applying to other pages
-        const { xOffset, yOffset } = await detectOffsetsFromImage(currentPage.imageUrl, currentPage.width, currentPage.height);
+        const { xOffset, yOffset } = await detectOffsetsFromImage(currentPage.imageUrl, currentPage.width, currentPage.height, currentPage.documentLayout);
         const newTemplate = {
             id: Date.now().toString(),
             name: newTemplateName.trim(),
+            schemaVersion: 1,
             createdAt: new Date().toISOString(),
             idRegions,
             answerRegions,
@@ -825,14 +885,14 @@ const App = () => {
         for (let i = 0; i < pages.length; i++) {
             setProgress({ current: i + 1, total: pages.length });
             const page = pages[i];
-            const { xOffset, yOffset } = await detectOffsetsFromImage(page.imageUrl, page.width, page.height);
+            const { xOffset, yOffset, lineY, sheet } = await detectOffsetsFromImage(page.imageUrl, page.width, page.height, page.documentLayout);
             // Differential shift: how much this page's content moved vs. the source page
             // Only shift on axes where alignment is enabled
             const dx = tplUseX ? (xOffset - sourceX) : 0;
             const dy = tplUseY ? (yOffset - sourceY) : 0;
             const baseRegions = templateToRegions(template, page.width, page.height, `p${page.id}`);
             const shiftedRegions = baseRegions.map(r => ({ ...r, x: r.x + dx, y: r.y + dy }));
-            updatedPages.push({ ...page, regions: shiftedRegions, results: {} });
+            updatedPages.push({ ...page, detectedLineY: lineY > 0 ? lineY : page.detectedLineY, regions: template.id === DEFAULT_TEMPLATE_ID && sheet ? sheet.regions.map(r => ({...r,id:r.id.replace('p0_', `p${page.id}_`)})) : shiftedRegions, results: {} });
         }
         setPages(updatedPages);
         setIsProcessing(false);
@@ -865,11 +925,11 @@ const App = () => {
                     for (let i = 0; i < pages.length; i++) {
                         setProgress({ current: i + 1, total: pages.length });
                         const page = pages[i];
-                        const { xOffset, yOffset } = await detectOffsetsFromImage(page.imageUrl, page.width, page.height);
+                        const { xOffset, yOffset, lineY, sheet } = await detectOffsetsFromImage(page.imageUrl, page.width, page.height, page.documentLayout);
                         const dx = useX ? (xOffset - sourceX) : 0;
                         const dy = useY ? (yOffset - sourceY) : 0;
                         const baseRegions = templateToRegions(tpl, page.width, page.height, `p${page.id}`);
-                        updatedPages.push({ ...page, regions: baseRegions.map(r => ({ ...r, x: r.x + dx, y: r.y + dy })), results: {} });
+                        updatedPages.push({ ...page, detectedLineY: lineY > 0 ? lineY : page.detectedLineY, regions: tpl.id === DEFAULT_TEMPLATE_ID && sheet ? sheet.regions.map(r => ({...r,id:r.id.replace('p0_', `p${page.id}_`)})) : baseRegions.map(r => ({ ...r, x: r.x + dx, y: r.y + dy })), results: {} });
                     }
                     setPages(updatedPages);
                     setIsProcessing(false);
@@ -936,6 +996,57 @@ const App = () => {
         setTemplates(prev => prev.filter(t => t.id !== templateId));
         setToast(`Template${tpl ? ` "${tpl.name}"` : ''} deleted.`);
         setTimeout(() => setToast(null), 3000);
+    };
+
+    const exportTemplate = (template) => {
+        const portableTemplate = {
+            schemaVersion: 1,
+            name: template.name,
+            idRegions: template.idRegions || [],
+            answerRegions: template.answerRegions || [],
+            sourceXOffset: template.sourceXOffset || 0,
+            sourceYOffset: template.sourceYOffset || 0,
+            useAlignmentY: template.useAlignmentY !== false,
+            useAlignmentX: template.useAlignmentX !== false,
+        };
+        const blob = new Blob([JSON.stringify(portableTemplate, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `${template.name.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-|-$/g, '') || 'template'}.json`;
+        anchor.click();
+        URL.revokeObjectURL(url);
+    };
+
+    const importTemplate = async (event) => {
+        const importedFile = event.target.files?.[0];
+        event.target.value = '';
+        if (!importedFile) return;
+        try {
+            const template = JSON.parse(await importedFile.text());
+            const validationError = validateTemplate(template);
+            if (validationError) throw new Error(validationError);
+            const baseName = String(template.name || 'Imported template').trim() || 'Imported template';
+            const existingNames = new Set(templates.map(item => item.name));
+            let name = baseName;
+            let suffix = 2;
+            while (existingNames.has(name)) name = `${baseName} (${suffix++})`;
+            const importedTemplate = {
+                ...template,
+                id: `imported-${Date.now()}`,
+                name,
+                createdAt: new Date().toISOString(),
+                isBuiltIn: false,
+            };
+            setTemplates(prev => [...prev, importedTemplate]);
+            setLastAppliedTemplateId(importedTemplate.id);
+            if (pages.length > 0) await applyTemplate(importedTemplate);
+            setToast(`Template "${name}" imported.`);
+            setTimeout(() => setToast(null), 3000);
+        } catch (error) {
+            setToast(`Template import failed: ${error.message}`);
+            setTimeout(() => setToast(null), 4000);
+        }
     };
 
     // --- Canvas Drawing ---
@@ -1259,7 +1370,8 @@ const App = () => {
                 if (idx === currentPageIndex) {
                     const updatedRegions = p.regions.map(r => {
                         if (r.id === selectedRegionId) {
-                            return { ...r, x: activeRegionStart.x + dx, y: activeRegionStart.y + dy };
+                            const x = activeRegionStart.x + dx, y = activeRegionStart.y + dy;
+                            return { ...r, x, y, bubbles: r.bubbles?.map(g => g.map(b => ({...b, x:b.x+x-r.x, y:b.y+y-r.y, cx:b.cx+x-r.x, cy:b.cy+y-r.y}))) };
                         }
                         return r;
                     });
@@ -1333,6 +1445,9 @@ const App = () => {
                         const b = pixels.data[i + 2];
                         grayData[i / 4] = 0.299 * r + 0.587 * g + 0.114 * b;
                     }
+                    if (pageObj.regions?.length && pageObj.regions.every(r => r.bubbles)) {
+                        resolve(readDetectedRegions(pixels.data, canvas.width, canvas.height, pageObj.regions)); return;
+                    }
                     const pageResults = {};
                     const pageRegions = pageObj.regions || [];
                     pageRegions.forEach(region => {
@@ -1357,7 +1472,7 @@ const App = () => {
                                     for (let px = cx + paddingX; px < cx + cw - paddingX; px++) {
                                         if (px < canvas.width && py < canvas.height) {
                                             const val = grayData[Math.floor(py) * canvas.width + Math.floor(px)];
-                                            if (val < 220) darkPixelCount++;
+                                            if (val < BLACK_PIXEL_THRESHOLD) darkPixelCount++;
                                             totalPixelCount++;
                                         }
                                     }
@@ -1370,7 +1485,7 @@ const App = () => {
                             rowScores.sort((a, b) => b.fillRatio - a.fillRatio);
 
                             // NEW LOGIC: Candidate System for ID
-                            const MIN_ID_THRESHOLD = 0.45; // Lowered to 5% to catch very light marks
+                            const MIN_ID_THRESHOLD = 0.08; // Accept light ID marks; ambiguity is handled by the gap check below.
                             const candidates = rowScores.filter(s => s.fillRatio >= MIN_ID_THRESHOLD);
 
                             let label = 'BLANK';
@@ -1402,7 +1517,6 @@ const App = () => {
                             regionResults.push({ qNum: bestRow, rowIndex: bestRow, detectedIndex: 0, label: label, confidence: maxFill });
                             pageResults[region.id] = regionResults;
                         } else {
-                            // ... (Answer scanning logic remains unchanged as requested)
                             const regionResults = [];
                             let validQuestionCount = 0;
                             rowLayouts.forEach((rowConfig, rowIndex) => {
@@ -1421,7 +1535,7 @@ const App = () => {
                                         for (let px = cx + paddingX; px < cx + cw - paddingX; px++) {
                                             if (px < canvas.width && py < canvas.height) {
                                                 const val = grayData[Math.floor(py) * canvas.width + Math.floor(px)];
-                                                if (val < 220) darkPixelCount++;
+                                                if (val < ANSWER_DARK_THRESHOLD) darkPixelCount++;
                                                 totalPixelCount++;
                                             }
                                         }
@@ -1429,26 +1543,12 @@ const App = () => {
                                     const fillRatio = totalPixelCount > 0 ? darkPixelCount / totalPixelCount : 0;
                                     colScores.push({ index: c, fillRatio: fillRatio });
                                 }
-                                colScores.sort((a, b) => b.fillRatio - a.fillRatio);
-                                const maxFill = colScores[0].fillRatio;
-                                const minFill = colScores[colScores.length - 1].fillRatio;
-                                const secondMaxFill = colScores.length > 1 ? colScores[1].fillRatio : 0;
-                                let label = '';
-                                let selectedIndex = -1;
-
-                                // Robust Answer Logic — tuned for custom templates
-                                if ((maxFill - minFill) < 0.08 || maxFill < 0.35) {
-                                    label = 'BLANK';
-                                }
-                                else if ((maxFill - secondMaxFill) < 0.10) {
-                                    label = 'MULT';
-                                }
-                                else {
-                                    selectedIndex = colScores[0].index;
-                                    label = region.labels[selectedIndex];
-                                }
-
-                                regionResults.push({ qNum: region.startQ + validQuestionCount, rowIndex: rowIndex, detectedIndex: selectedIndex, label: label, confidence: maxFill });
+                                const scoreByIndex = Array.from({ length: region.labels.length }, (_, index) => {
+                                    const score = colScores.find(item => item.index === index);
+                                    return score ? score.fillRatio : 0;
+                                });
+                                const classification = classifyAnswerScores(scoreByIndex, region.labels);
+                                regionResults.push({ qNum: region.startQ + validQuestionCount, rowIndex: rowIndex, detectedIndex: classification.selectedIndex, label: classification.label, confidence: classification.confidence, averages: classification.averages });
                                 validQuestionCount++;
                             });
                             pageResults[region.id] = regionResults;
@@ -1489,8 +1589,7 @@ const App = () => {
         // Auto-jump to first page with incomplete student ID
         const incompleteIndices = [];
         newPages.forEach((page, index) => {
-            const name = getPageName(page, index);
-            if (name.startsWith('Page ')) {
+            if (hasIncompleteId(page.regions || [], page.results)) {
                 incompleteIndices.push(index);
             }
         });
@@ -1560,14 +1659,10 @@ const App = () => {
         const rowNum_Marks = endRow + 3;
         const rowNum_Key = endRow + 6;
 
-        let totalFullMark = 0;
-
         for (let q = 1; q <= maxQ; q++) {
             const colLetter = getExcelCol(q);
             const range = `${colLetter}${startRow}:${colLetter}${endRow}`;
             const qMark = getQuestionMark(q);
-            totalFullMark += qMark;
-
             footerRows[IDX_MARKS].push(qMark);
 
             const key = parsedAnswerKey[q] || "-";
@@ -1808,6 +1903,24 @@ const App = () => {
                     >
                         <Plus className="w-3 h-3" /> Add New Template
                     </button>
+                    <div className="grid grid-cols-2 gap-1">
+                        <button
+                            onClick={() => currentPage && exportTemplate(allTemplates.find(t => t.id === lastAppliedTemplateId) || getDefaultTemplate())}
+                            disabled={!currentPage}
+                            className="py-1.5 text-xs font-medium text-[#58a6ff] bg-[#1f6feb]/10 rounded border border-[#1f6feb]/30 hover:bg-[#1f6feb]/20 disabled:opacity-40 disabled:cursor-not-allowed flex justify-center items-center gap-1"
+                            title="Export the active template as JSON"
+                        >
+                            <Download className="w-3 h-3" /> Export JSON
+                        </button>
+                        <button
+                            onClick={() => importTemplateInputRef.current?.click()}
+                            className="py-1.5 text-xs font-medium text-[#c9d1d9] bg-[#21262d] rounded border border-[#30363d] hover:bg-[#30363d] flex justify-center items-center gap-1"
+                            title="Import a template JSON file"
+                        >
+                            <Upload className="w-3 h-3" /> Import JSON
+                        </button>
+                        <input ref={importTemplateInputRef} type="file" accept="application/json,.json" onChange={importTemplate} className="hidden" />
+                    </div>
                 </div>
             )}
         </div>
@@ -1846,15 +1959,7 @@ const App = () => {
         const result = [];
         pages.forEach((page, index) => {
             if (!page.results) { result.push(index); return; }
-            const idRegions = (page.regions || []).filter(r => r.type === 'id');
-            if (idRegions.length === 0) { result.push(index); return; }
-            const hasIncomplete = idRegions.some(r => {
-                const res = page.results[r.id];
-                if (!res || res.length === 0) return true;
-                const label = res[0].label;
-                return !label || label === '?' || label === 'BLANK' || label === 'MULT';
-            });
-            if (hasIncomplete) result.push(index);
+            if (hasIncompleteId(page.regions || [], page.results)) result.push(index);
         });
         return result;
     };
@@ -1874,20 +1979,21 @@ const App = () => {
 
     // --- Manual Answer Editing ---
     const cycleAnswer = (regionId, resultIndex) => {
-        const cycleOrder = ['A', 'B', 'C', 'D', 'MULT', 'BLANK'];
         setPages(prevPages => prevPages.map((p, idx) => {
             if (idx === currentPageIndex) {
                 const newResults = { ...p.results };
                 const regionResults = [...newResults[regionId]];
                 const current = regionResults[resultIndex];
+                const region = p.regions.find(item => item.id === regionId);
+                const cycleOrder = [...(region?.labels || ['A', 'B', 'C', 'D']), 'MULT', 'BLANK'];
                 const currentLabel = current.label;
                 const currentCycleIdx = cycleOrder.indexOf(currentLabel);
                 const nextIdx = (currentCycleIdx + 1) % cycleOrder.length;
                 const nextLabel = cycleOrder[nextIdx];
 
                 let newDetectedIndex = current.detectedIndex;
-                if (['A', 'B', 'C', 'D'].includes(nextLabel)) {
-                    newDetectedIndex = ['A', 'B', 'C', 'D'].indexOf(nextLabel);
+                if (region?.labels?.includes(nextLabel)) {
+                    newDetectedIndex = region.labels.indexOf(nextLabel);
                 } else {
                     newDetectedIndex = -1;
                 }
@@ -2295,26 +2401,44 @@ const App = () => {
                 {showResults && currentPage && currentPage.results && (
                     <div className="absolute bottom-0 left-0 right-0 bg-[#010409] border-t border-[#30363d] shadow-xl max-h-[300px] flex flex-col transition-transform z-30">
                         <div className="px-4 py-2 border-b border-[#30363d] flex justify-between items-center bg-[#0d1117]">
-                            <div className="flex items-center gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                                 <UserSquare2 className="w-4 h-4 text-[#58a6ff]" />
                                 {getIdFieldsForPage(currentPageIndex).map((field) => {
                                     const val = getIdValueByRegionId(field.regionId);
                                     const isIncomplete = val === '?';
+                                    if (isEditingIds) {
+                                        return (
+                                            <select
+                                                key={field.regionId}
+                                                value={val}
+                                                onChange={(e) => updateIdResult(field.regionId, e.target.value)}
+                                                className={`text-sm font-bold px-1.5 py-0.5 rounded border outline-none cursor-pointer ${isIncomplete ? 'bg-[#da3633]/20 border-[#da3633]/40 text-[#f85149]' : 'bg-[#161b22] border-[#30363d] text-[#e6edf3] hover:border-[#58a6ff]'}`}
+                                                title={field.label}
+                                            >
+                                                <option value="?" disabled>?</option>
+                                                {field.options.map((opt) => (
+                                                    <option key={opt} value={opt}>{opt}</option>
+                                                ))}
+                                            </select>
+                                        );
+                                    }
                                     return (
-                                        <select
+                                        <span
                                             key={field.regionId}
-                                            value={val}
-                                            onChange={(e) => updateIdResult(field.regionId, e.target.value)}
-                                            className={`text-sm font-bold px-1.5 py-0.5 rounded border outline-none cursor-pointer ${isIncomplete ? 'bg-[#da3633]/20 border-[#da3633]/40 text-[#f85149]' : 'bg-[#161b22] border-[#30363d] text-[#e6edf3] hover:border-[#58a6ff]'}`}
+                                            className={`text-lg font-bold leading-none ${isIncomplete ? 'text-[#f85149]' : 'text-[#e6edf3]'}`}
                                             title={field.label}
                                         >
-                                            <option value="?" disabled>?</option>
-                                            {field.options.map((opt) => (
-                                                <option key={opt} value={opt}>{opt}</option>
-                                            ))}
-                                        </select>
+                                            {val}
+                                        </span>
                                     );
                                 })}
+                                <button
+                                    onClick={() => setIsEditingIds(v => !v)}
+                                    className={`ml-1 rounded p-1 transition-colors ${isEditingIds ? 'text-[#3fb950] hover:bg-[#238636]/10' : 'text-[#484f58] hover:text-[#58a6ff] hover:bg-[#1f6feb]/10'}`}
+                                    title={isEditingIds ? 'Done editing' : 'Edit student ID'}
+                                >
+                                    {isEditingIds ? <Check className="w-4 h-4" /> : <Pencil className="w-4 h-4" />}
+                                </button>
                             </div>
                             <button onClick={() => setShowResults(false)} className="text-[#7d8590] hover:text-[#e6edf3] bg-transparent"><ChevronDown /></button>
                         </div>
