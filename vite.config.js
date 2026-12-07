@@ -12,6 +12,8 @@ export default defineConfig({
         main: resolve(__dirname, 'index.html'),
         // The new beta entry point
         beta: resolve(__dirname, 'beta/index.html'),
+        // The test entry point (PDF Multi-Cropper)
+        test: resolve(__dirname, 'test/index.html'),
         alpha: resolve(__dirname, 'alpha/index.html'),
       },
     },
